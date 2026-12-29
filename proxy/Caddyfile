@@ -1,0 +1,32 @@
+# Main entrypoint for the droplet.
+# Caddy terminates HTTPS for every site below and gets/renews
+# Let's Encrypt certificates automatically (HTTP-01 / TLS-ALPN-01).
+# WebSocket upgrades are proxied out of the box by reverse_proxy.
+{
+	# Contact address for Let's Encrypt expiry/problem notices.
+	email {$ACME_EMAIL}
+}
+
+# Shared settings for every upstream app.
+(app) {
+	encode zstd gzip
+	log {
+		output stdout
+		format console
+	}
+}
+
+borpush.hangrycats.online {
+	import app
+	reverse_proxy 127.0.0.1:8080
+}
+
+brofence.hangrycats.online {
+	import app
+	reverse_proxy 127.0.0.1:8081
+}
+
+birdgame.hangrycats.online {
+	import app
+	reverse_proxy 127.0.0.1:8082
+}
