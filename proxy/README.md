@@ -23,6 +23,9 @@ deployed by its own repo's GitHub Action. This folder owns the only Caddy config
 - `Caddyfile`: sites and routing. Add an app by copying one site block.
 - `setup.sh`: installs Caddy, installs `Caddyfile` as `/etc/caddy/Caddyfile`
   (backing up the old one), and configures ufw. Safe to re-run.
+- `deploy.sh`: copies `Caddyfile` to the droplet, validates it there and reloads
+  Caddy. Run by `.github/workflows/deploy-proxy.yml` on every push to `main`
+  that touches `proxy/` (or by hand from the Actions tab).
 
 ## New server
 
@@ -53,15 +56,22 @@ bypass ufw.
 
 ## Changing routes
 
-Edit `Caddyfile`, merge, then on the droplet:
+Edit `Caddyfile` and merge to `main`. The **Deploy proxy** GitHub Action
+uploads it, runs `caddy validate` on the droplet (an invalid file never
+replaces the running one), and reloads Caddy with no downtime. The previous
+file is kept as `/etc/caddy/Caddyfile.prev`.
 
-```sh
-cd /opt/public && git pull && bash proxy/setup.sh
-```
+It uses the same repository secrets as the app repos (Settings > Secrets and
+variables > Actions):
 
-or by hand: `caddy validate --config /etc/caddy/Caddyfile && systemctl reload caddy`.
-A reload has no downtime. Certificates live in `/var/lib/caddy` and survive
-reloads and upgrades.
+| Secret | Value |
+| --- | --- |
+| `DROPLET_HOST` | droplet IP or hostname |
+| `DROPLET_SSH_KEY` | private key whose public half is in the droplet's `~/.ssh/authorized_keys` |
+| `DROPLET_USER` | optional, defaults to `root` |
+
+By hand: `DROPLET=root@<ip> bash proxy/deploy.sh`. Certificates live in
+`/var/lib/caddy` and survive reloads and upgrades.
 
 ## Moving the existing droplet to this setup
 
@@ -70,7 +80,7 @@ Caddy config. The ports swap here, so do it in one go:
 
 1. Merge the app PRs that drop Caddy and move the ports (bropush to 8080,
    brofence to 8081). Their next deploy rewrites the service port.
-2. Run `setup.sh` from this folder. It backs up the old `/etc/caddy/Caddyfile`
+2. Run `setup.sh` from this folder (once; later Caddyfile changes deploy via the Action). It backs up the old `/etc/caddy/Caddyfile`
    and moves `/etc/caddy/Caddyfile.d` aside.
 3. Check: `curl -sI https://brofence.hangrycats.online` and the same for the
    other two.

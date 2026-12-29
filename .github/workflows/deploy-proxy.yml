@@ -1,0 +1,49 @@
+# Deploys proxy/Caddyfile to the DigitalOcean droplet on every push to main that touches proxy/ (or on demand).
+# Needs the droplet prepared once with proxy/setup.sh, plus the same repository secrets as the app repos:
+#   DROPLET_HOST     droplet IP or hostname
+#   DROPLET_SSH_KEY  private key (whole file) whose public key is in the droplet's authorized_keys
+#   DROPLET_USER     optional, defaults to root (must be able to write /etc/caddy and reload caddy)
+name: Deploy proxy
+
+on:
+  push:
+    branches: [main]
+    paths: ['proxy/**', '.github/workflows/deploy-proxy.yml']
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: SSH key
+        env:
+          SSH_KEY: ${{ secrets.DROPLET_SSH_KEY }}
+          HOST: ${{ secrets.DROPLET_HOST }}
+        run: |
+          test -n "$HOST" || { echo "::error::DROPLET_HOST secret is missing"; exit 1; }
+          test -n "$SSH_KEY" || { echo "::error::DROPLET_SSH_KEY secret is missing"; exit 1; }
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -T 15 -H "$HOST" >> ~/.ssh/known_hosts
+
+      - name: Deploy Caddyfile
+        env:
+          DROPLET: ${{ secrets.DROPLET_USER || 'root' }}@${{ secrets.DROPLET_HOST }}
+          SSH_OPTS: -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -o BatchMode=yes
+        run: bash proxy/deploy.sh
+
+      - name: Clean up key
+        if: always()
+        run: rm -f ~/.ssh/deploy_key
