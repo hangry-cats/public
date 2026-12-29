@@ -1,93 +1,80 @@
 # Droplet reverse proxy
 
-[Caddy](https://caddyserver.com) is the single public entrypoint for the
-DigitalOcean droplet. It terminates HTTPS, gets and renews Let's Encrypt
-certificates automatically, and routes each subdomain to an app on a local port.
+[Caddy](https://caddyserver.com), installed natively from its apt repo and run by
+systemd, is the single public entrypoint for the DigitalOcean droplet. It
+terminates HTTPS, gets and renews Let's Encrypt certificates automatically, and
+routes each subdomain to an app listening on a local port.
 
-| Subdomain                    | Upstream         |
-| ---------------------------- | ---------------- |
-| `borpush.hangrycats.online`  | `127.0.0.1:8080` |
-| `brofence.hangrycats.online` | `127.0.0.1:8081` |
-| `birdgame.hangrycats.online` | `127.0.0.1:8082` |
+| Subdomain                    | Upstream         | App repo                 |
+| ---------------------------- | ---------------- | ------------------------ |
+| `borpush.hangrycats.online`  | `127.0.0.1:8080` | `hangry-cats/bropush`    |
+| `brofence.hangrycats.online` | `127.0.0.1:8081` | `hangry-cats/brofence`   |
+| `birdgame.hangrycats.online` | `127.0.0.1:8082` | `hangry-cats/birdgame` (client) |
+| `birdgame-api.hangrycats.online` | `127.0.0.1:8083` | `hangry-cats/birdgame` (multiplayer WebSocket API) |
 
 Plain HTTP is redirected to HTTPS. WebSockets work with no extra config.
 
+The apps no longer install or configure Caddy and never touch ports 80/443.
+Each one runs as its own systemd service bound to `127.0.0.1:<port>` and is
+deployed by its own repo's GitHub Action. This folder owns the only Caddy config.
+
 ## Files
 
-- `Caddyfile`: sites and routing. Add a new app by copying one site block.
-- `compose.yaml`: runs Caddy with host networking so it can bind 80/443 and
-  reach the apps on `127.0.0.1`.
-- `.env.example`: copy to `.env` and set `ACME_EMAIL` (Let's Encrypt notices).
+- `Caddyfile`: sites and routing. Add an app by copying one site block.
+- `setup.sh`: installs Caddy, installs `Caddyfile` as `/etc/caddy/Caddyfile`
+  (backing up the old one), and configures ufw. Safe to re-run.
 
-## 1. DNS
+## New server
 
-Point each subdomain at the droplet's public IP (A record, plus AAAA if the
-droplet has IPv6):
+1. **DNS**: point each subdomain at the droplet's public IP (A record, plus AAAA
+   if the droplet has IPv6). That's four names, including `birdgame-api`. A wildcard `*.hangrycats.online` also works. Wait
+   until `dig +short brofence.hangrycats.online` returns the droplet IP, or the
+   first certificate requests fail (Caddy retries, but Let's Encrypt rate
+   limits failures). On Cloudflare, use "DNS only" (grey cloud).
+2. **Proxy**: on the droplet, as root:
 
-```
-borpush.hangrycats.online   A   <droplet IPv4>
-brofence.hangrycats.online  A   <droplet IPv4>
-birdgame.hangrycats.online  A   <droplet IPv4>
-```
+   ```sh
+   git clone https://github.com/hangry-cats/public.git /opt/public
+   bash /opt/public/proxy/setup.sh
+   journalctl -u caddy -f        # watch certificates being issued
+   ```
 
-A wildcard `*.hangrycats.online A <droplet IPv4>` also works. Wait until
-`dig +short brofence.hangrycats.online` returns the droplet IP before starting
-Caddy, or the first certificate requests will fail (Caddy retries, but Let's
-Encrypt rate limits failed attempts).
+3. **Apps**: run each app repo's `deploy/setup-droplet.sh` once (it creates the
+   service on its port), set its GitHub Action secrets, then push to its main
+   branch to deploy.
 
-If DNS is on Cloudflare, use "DNS only" (grey cloud) so Caddy, not Cloudflare,
-terminates TLS.
+## Firewall
 
-## 2. Firewall
-
-Only SSH, HTTP and HTTPS should be reachable from the internet:
-
-```sh
-ufw allow OpenSSH
-ufw allow 80/tcp     # ACME HTTP challenge + redirect to HTTPS
-ufw allow 443/tcp    # HTTPS
-ufw allow 443/udp    # HTTP/3 (optional)
-ufw enable
-```
-
-Do the same in a DigitalOcean Cloud Firewall if you use one. Do **not** open
-8080-8082.
-
-Important: Docker writes its own iptables rules and **bypasses ufw** for
-published ports. If an app runs in Docker, publish it on loopback only, so it
-is reachable by Caddy but not from the internet:
-
-```yaml
-ports:
-  - "127.0.0.1:8081:8080"   # not "8081:8080"
-```
-
-Apps running directly on the host should listen on `127.0.0.1` for the same
-reason.
-
-## 3. Run
-
-```sh
-cd proxy
-cp .env.example .env    # then edit ACME_EMAIL
-docker compose up -d
-docker compose logs -f caddy   # watch certificates being issued
-```
-
-Certificates are stored in the `caddy_data` volume and renewed automatically
-well before expiry. Don't delete that volume, or Caddy will request new
-certificates on next start.
+`setup.sh` opens only SSH, 80/tcp, 443/tcp and 443/udp (HTTP/3) in ufw. Mirror
+that in a DigitalOcean Cloud Firewall if you use one. Never open 8080-8083: the
+apps bind to `127.0.0.1` and are reached only through Caddy. If an app ever runs
+in Docker, publish it as `127.0.0.1:8081:...`, because Docker's iptables rules
+bypass ufw.
 
 ## Changing routes
 
-Edit `Caddyfile`, then reload with no downtime:
+Edit `Caddyfile`, merge, then on the droplet:
 
 ```sh
-docker compose exec -w /etc/caddy caddy caddy reload
+cd /opt/public && git pull && bash proxy/setup.sh
 ```
 
-Validate first with:
+or by hand: `caddy validate --config /etc/caddy/Caddyfile && systemctl reload caddy`.
+A reload has no downtime. Certificates live in `/var/lib/caddy` and survive
+reloads and upgrades.
 
-```sh
-docker compose exec -w /etc/caddy caddy caddy validate
-```
+## Moving the existing droplet to this setup
+
+Before this, Brofence (port 8080) and Bropush (port 8081) each wrote their own
+Caddy config. The ports swap here, so do it in one go:
+
+1. Merge the app PRs that drop Caddy and move the ports (bropush to 8080,
+   brofence to 8081). Their next deploy rewrites the service port.
+2. Run `setup.sh` from this folder. It backs up the old `/etc/caddy/Caddyfile`
+   and moves `/etc/caddy/Caddyfile.d` aside.
+3. Check: `curl -sI https://brofence.hangrycats.online` and the same for the
+   other two.
+
+Any old domain that the previous Caddyfile served (for example
+`brofence.online`) stops being served unless you add it as a site here, e.g.
+`brofence.online { redir https://brofence.hangrycats.online{uri} }`.
